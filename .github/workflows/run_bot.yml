@@ -1,0 +1,67 @@
+name: Run Metaculus Forecasting Bot
+
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Run mode (all, spring, minibench, market_pulse)"
+        required: false
+        default: "all"
+      dry_run:
+        description: "Dry run (do not publish forecasts)"
+        required: false
+        type: boolean
+        default: false
+      max_questions:
+        description: "Optional max questions per tournament (blank = unlimited)"
+        required: false
+        default: ""
+  schedule:
+    # Every 20 minutes, offset off the hour for MiniBench's 3-hour windows
+    - cron: "*/20 * * * *"
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  forecast:
+    runs-on: ubuntu-latest
+    timeout-minutes: 18
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install dependencies
+        run: uv sync --locked
+
+      - name: Run forecasting bot
+        env:
+          METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          ASKNEWS_CLIENT_ID: ${{ secrets.ASKNEWS_CLIENT_ID }}
+          ASKNEWS_SECRET: ${{ secrets.ASKNEWS_SECRET }}
+          SPRING_FUTUREEVAL_TOURNAMENT_ID: ${{ vars.SPRING_FUTUREEVAL_TOURNAMENT_ID || '33232' }}
+          MINIBENCH_TOURNAMENT_ID: ${{ vars.MINIBENCH_TOURNAMENT_ID || 'minibench' }}
+          MARKET_PULSE_TOURNAMENT_ID: ${{ vars.MARKET_PULSE_TOURNAMENT_ID || '' }}
+          FORECASTER_MODELS: ${{ vars.FORECASTER_MODELS || '' }}
+          MAX_COST_PER_RUN: ${{ vars.MAX_COST_PER_RUN || '5.00' }}
+          MAX_COST_PER_QUESTION: ${{ vars.MAX_COST_PER_QUESTION || '0.50' }}
+        run: |
+          MODE="${{ inputs.mode || 'all' }}"
+          EXTRA_ARGS=""
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --dry-run"
+          fi
+          if [ -n "${{ inputs.max_questions }}" ]; then
+            EXTRA_ARGS="$EXTRA_ARGS --max-questions ${{ inputs.max_questions }}"
+          fi
+          uv run python main.py --mode "$MODE" $EXTRA_ARGS

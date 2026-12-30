@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
-from typing import Any
+from typing import Any, Sequence
 
 from forecasting_tools import (
     BinaryPrediction,
@@ -41,6 +42,8 @@ from metaculus_bot.aggregation import (
     sanitize_numeric_percentiles,
 )
 from metaculus_bot.config import BotConfig
+from metaculus_bot.credits import CreditMonitor
+from metaculus_bot.llm import BoundedLlm, QuestionMeter, active_meter, reasoning_options
 from metaculus_bot.cost_guard import BudgetExceededError, CostGuard, estimate_question_cost
 from metaculus_bot.prompts import (
     build_binary_prompt,
@@ -66,6 +69,16 @@ def _extract_binary_prob_fallback(text: str) -> float | None:
     return clamp_binary_probability(val)
 
 
+def question_identity(question: MetaculusQuestion) -> str:
+    qid = getattr(question, "id_of_question", None)
+    if qid is not None:
+        return f"question:{qid}"
+    pid = getattr(question, "id_of_post", None)
+    if pid is not None:
+        return f"post:{pid}"
+    return str(getattr(question, "page_url", None) or question.question_text)
+
+
 class AutonomousForecastBot(ForecastBot):
     """
     Autonomous multi-model OpenRouter forecasting bot for FutureEval, MiniBench, and Market Pulse.
@@ -86,8 +99,14 @@ class AutonomousForecastBot(ForecastBot):
         research_pipeline: ResearchPipeline | None = None,
         cost_guard: CostGuard | None = None,
         skip_previously_forecasted_questions: bool = True,
+        credit_monitor: CreditMonitor | None = None,
     ) -> None:
         self.config = config
+        self.credit_monitor = credit_monitor
+        self._completed_questions: set[str] = set()
+        self.should_stop: Any = None
+        self.on_published: Any = None
+        self.stop_for_credit = False
         self.research_pipeline = research_pipeline or ResearchPipeline(
             asknews_client_id=config.asknews_client_id,
             asknews_secret=config.asknews_secret,
@@ -100,26 +119,35 @@ class AutonomousForecastBot(ForecastBot):
         self._ensemble_llms: list[tuple[str, GeneralLlm]] = [
             (
                 model_name,
-                GeneralLlm(
+                BoundedLlm(
                     model=model_name,
                     temperature=config.temperature,
                     timeout=config.llm_timeout_seconds,
                     allowed_tries=config.llm_allowed_tries,
+                    max_tokens=config.forecaster_max_tokens,
+                    num_retries=0,
+                    **reasoning_options(model_name),
                 ),
             )
             for model_name in config.forecaster_models
         ]
-        self._parser_llm = GeneralLlm(
+        self._parser_llm = BoundedLlm(
             model=config.parser_model,
             temperature=0.0,
             timeout=60,
             allowed_tries=2,
+            max_tokens=config.parser_max_tokens,
+            num_retries=0,
+            **reasoning_options(config.parser_model, auxiliary=True),
         )
-        self._summarizer_llm = GeneralLlm(
+        self._summarizer_llm = BoundedLlm(
             model=config.summarizer_model,
             temperature=0.1,
             timeout=60,
             allowed_tries=2,
+            max_tokens=config.summarizer_max_tokens,
+            num_retries=0,
+            **reasoning_options(config.summarizer_model, auxiliary=True),
         )
 
         llms: dict[str, str | GeneralLlm | None] = {
@@ -138,6 +166,7 @@ class AutonomousForecastBot(ForecastBot):
             llms=llms,
             enable_summarize_research=False,
             extra_metadata_in_explanation=True,
+            required_successful_predictions=1 / len(self._ensemble_llms),
             metaculus_client=metaculus_client,
         )
         self._last_model_outputs: dict[str, list[tuple[str, str, str]]] = {}
@@ -152,6 +181,40 @@ class AutonomousForecastBot(ForecastBot):
         )
         return research
 
+    async def forecast_questions(
+        self,
+        questions: Sequence[MetaculusQuestion],
+        return_exceptions: bool = False,
+    ) -> list[ForecastReport] | list[ForecastReport | BaseException]:
+        """Forecast one question at a time, skipping questions already completed."""
+        reports: list[Any] = []
+        seen: set[str] = set()
+        for question in questions:
+            identity = question_identity(question)
+            if identity in seen:
+                logger.info("Skipping duplicate question %s", question.page_url)
+                continue
+            seen.add(identity)
+            if self.skip_previously_forecasted_questions and (
+                question.already_forecasted or identity in self._completed_questions
+            ):
+                logger.info("Skipping previously forecasted question %s", question.page_url)
+                continue
+            if self.should_stop is not None and self.should_stop():
+                logger.info("Stopping before another question: cycle time or credit limit reached.")
+                break
+            if self.credit_monitor is not None and not self.credit_monitor.available():
+                break
+            try:
+                report = await self._run_individual_question_with_error_propagation(question)
+            except Exception as exc:
+                if not return_exceptions:
+                    raise
+                reports.append(exc)
+            else:
+                reports.append(report)
+        return reports
+
     async def _run_individual_question(
         self, question: MetaculusQuestion
     ) -> ForecastReport:
@@ -162,44 +225,83 @@ class AutonomousForecastBot(ForecastBot):
         if not self.cost_guard.can_start_question(est_cost):
             raise BudgetExceededError(
                 f"Budget guard stopped before {question.page_url}: "
-                f"spent=${self.cost_guard.total_spent:.4f}, "
-                f"cap=${self.cost_guard.max_cost_per_run:.2f}"
+                f"spent={self.cost_guard.total_spent:.4f} USD, "
+                f"cap={self.cost_guard.max_cost_per_run:.2f} USD"
             )
 
         q_key = str(question.id_of_post or question.page_url or question.question_text)
         self._last_model_outputs[q_key] = []
+        meter = QuestionMeter(guard=self.cost_guard)
+        token = active_meter.set(meter)
+        try:
+            report = await super()._run_individual_question(question)
+        except BaseException:
+            if meter.spent > 0:
+                self.cost_guard.record_question_cost(
+                    q_key, actual_cost=meter.spent, fallback_estimate=est_cost
+                )
+                if self.credit_monitor is not None:
+                    self.credit_monitor.record_spend(meter.spent)
+            if meter.credit_blocked:
+                self.stop_for_credit = True
+            raise
+        finally:
+            active_meter.reset(token)
 
-        report = await super()._run_individual_question(question)
-        self.cost_guard.record_question_cost(
+        recorded = self.cost_guard.record_question_cost(
             q_key,
-            actual_cost=report.price_estimate or 0.0,
+            actual_cost=max(report.price_estimate or 0.0, meter.spent),
             fallback_estimate=est_cost,
         )
+        if self.credit_monitor is not None:
+            self.credit_monitor.record_spend(recorded)
+        if meter.credit_blocked:
+            self.stop_for_credit = True
+        if self.publish_reports_to_metaculus:
+            self._completed_questions.add(question_identity(question))
+            if self.on_published is not None:
+                self.on_published(question)
         return report
 
     async def _research_and_make_predictions(
         self, question: MetaculusQuestion
     ) -> ResearchWithPredictions[PredictionTypes]:
-        """Run research once, then invoke each model in our OpenRouter ensemble in parallel."""
+        """Run research once, then invoke each ensemble model sequentially."""
         notepad = await self._get_notepad(question)
         notepad.total_research_reports_attempted += 1
         research = await self.run_research(question)
         summary_report = research
 
-        tasks = [
-            self._make_prediction_with_llm(question, research, model_name, llm)
-            for model_name, llm in self._ensemble_llms
-        ]
-        valid_predictions, errors, exception_group = (
-            await self._gather_results_and_exceptions(tasks)
-        )
+        valid_predictions: list[Any] = []
+        errors: list[str] = []
+        exceptions: list[BaseException] = []
+        for model_name, llm in self._ensemble_llms:
+            try:
+                prediction = await self._make_prediction_with_llm(
+                    question, research, model_name, llm
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                errors.append(f"{exc.__class__.__name__}: {exc}")
+                exceptions.append(exc)
+                continue
+            valid_predictions.append(prediction)
+
         if errors:
             logger.warning("Ensemble member errors on %s: %s", question.page_url, errors)
         if not valid_predictions:
-            assert exception_group is not None
+            exception_group = ExceptionGroup(f"Errors: {errors}", exceptions)  # type: ignore[arg-type]
             self._reraise_exception_with_prepended_message(
                 exception_group,
                 "All ensemble models failed while forecasting",
+            )
+        elif len(valid_predictions) < len(self._ensemble_llms):
+            logger.warning(
+                "Using partial ensemble for %s: %d of %d model predictions succeeded.",
+                question.page_url,
+                len(valid_predictions),
+                len(self._ensemble_llms),
             )
 
         return ResearchWithPredictions(

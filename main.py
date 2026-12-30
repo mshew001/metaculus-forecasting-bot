@@ -3,6 +3,11 @@
 from __future__ import annotations
 
 import argparse
+import json
+import math
+import os
+import time
+from pathlib import Path
 import asyncio
 import logging
 import sys
@@ -18,6 +23,7 @@ from metaculus_bot.aggregation import (
     sanitize_numeric_percentiles,
 )
 from metaculus_bot.config import BotConfig, RunMode, load_config
+from metaculus_bot.credits import CreditMonitor
 from metaculus_bot.cost_guard import CostGuard, estimate_question_cost
 
 dotenv.load_dotenv()
@@ -129,66 +135,191 @@ def _validate_live_credentials(config: BotConfig) -> list[str]:
     return missing
 
 
+class LoopState:
+    """State shared by repeated cycles in one long-running job."""
+
+    def __init__(self, path: str | None = None) -> None:
+        self.path = Path(path) if path else None
+        self.spent = 0.0
+        self.published: set[str] = set()
+        self.failures: dict[str, int] = {}
+        if self.path is not None and self.path.exists():
+            data = json.loads(self.path.read_text())
+            self.spent = float(data.get("spent", 0.0))
+            self.published = set(data.get("published", []))
+            self.failures = dict(data.get("failures", {}))
+
+    def save(self) -> None:
+        if self.path is None:
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        temp = self.path.with_suffix(self.path.suffix + ".tmp")
+        temp.write_text(json.dumps({
+            "spent": self.spent,
+            "published": sorted(self.published),
+            "failures": self.failures,
+        }))
+        temp.replace(self.path)
+
+
 async def _run_live(
     config: BotConfig,
     mode: RunMode,
     question_id: int | None,
+    *,
+    state: LoopState | None = None,
+    deadline: float | None = None,
 ) -> int:
     from forecasting_tools import ForecastReport, MetaculusClient
-    from metaculus_bot.bot import AutonomousForecastBot
+    from metaculus_bot.bot import AutonomousForecastBot, question_identity
+
+    if state is None:
+        state_path = os.environ.get("METACULUS_LOOP_STATE", "").strip()
+        if state_path:
+            state = LoopState(state_path)
 
     client = MetaculusClient(token=config.metaculus_token)
     cost_guard = CostGuard(
         max_cost_per_run=config.max_cost_per_run,
         max_cost_per_question=config.max_cost_per_question,
+        total_spent=state.spent if state is not None else 0.0,
     )
+    credits = CreditMonitor(config.openrouter_api_key, config.min_openrouter_credit)
+    credits.check()
+    stop_env = os.environ.get("METACULUS_STOP_AT", "").strip()
+    if deadline is None and stop_env:
+        deadline = float(stop_env)
 
     all_reports: list[Any] = []
+    stopping_for_credit = False
 
-    if question_id is not None:
-        logger.info("Fetching single Metaculus post ID %d (dry_run=%s)", question_id, config.dry_run)
-        q_or_list = client.get_question_by_post_id(question_id, group_question_mode="unpack_subquestions")
-        questions = q_or_list if isinstance(q_or_list, list) else [q_or_list]
+    async def forecast(questions: list[Any], skip_previous: bool) -> None:
+        nonlocal stopping_for_credit
+
+        eligible = []
+        for q in questions:
+            identity = question_identity(q)
+            if state is not None:
+                if identity in state.published and (skip_previous or question_id is None):
+                    logger.info("Skipping question already completed in this loop: %s", q.page_url)
+                    continue
+                if state.failures.get(identity, 0) >= 3:
+                    logger.warning(
+                        "Skipping %s after 3 failed cycles in this job; a later job may retry it.",
+                        q.page_url,
+                    )
+                    continue
+            eligible.append(q)
+
         bot = AutonomousForecastBot(
             config,
             metaculus_client=client,
             cost_guard=cost_guard,
-            skip_previously_forecasted_questions=False,
+            skip_previously_forecasted_questions=skip_previous,
+            credit_monitor=credits,
         )
-        reports = await bot.forecast_questions(questions, return_exceptions=True)
-        all_reports.extend(reports)
-    else:
-        targets = config.resolve_tournaments(mode)
-        if not targets:
-            logger.info("No tournaments configured for mode=%s (e.g. MARKET_PULSE_TOURNAMENT_ID unset).", mode)
-            return 0
 
-        for target in targets:
-            logger.info(
-                "Checking tournament '%s' (id=%r, skip_previously_forecasted=%s, dry_run=%s)",
-                target.name,
-                target.tournament_id,
-                target.skip_previously_forecasted,
-                config.dry_run,
+        def should_stop() -> bool:
+            if bot.stop_for_credit:
+                return True
+            if deadline is not None and time.time() >= deadline:
+                logger.info("Loop time limit reached; leaving remaining questions for the next job.")
+                return True
+            return False
+
+        bot.should_stop = should_stop
+
+        for q in eligible:
+            if should_stop() or not credits.available():
+                break
+            closed = getattr(q, "close_time", None)
+            if question_id is None and closed is not None:
+                if closed.tzinfo is None:
+                    closed = closed.replace(tzinfo=timezone.utc)
+                if closed <= datetime.now(timezone.utc):
+                    logger.info("Skipping closed question %s", q.page_url)
+                    continue
+
+            identity = question_identity(q)
+
+            def published(published_question: Any) -> None:
+                if state is not None:
+                    state.published.add(question_identity(published_question))
+                    state.spent = cost_guard.total_spent
+                    state.save()
+
+            bot.on_published = published
+            try:
+                reports = await bot.forecast_questions([q], return_exceptions=True)
+                all_reports.extend(reports)
+                if state is not None:
+                    if any(isinstance(r, BaseException) for r in reports):
+                        budget_stop = any(
+                            isinstance(r, BaseException) and "BudgetExceededError" in str(r)
+                            for r in reports
+                        )
+                        if not bot.stop_for_credit and not budget_stop:
+                            state.failures[identity] = state.failures.get(identity, 0) + 1
+                    elif config.dry_run and any(isinstance(r, ForecastReport) for r in reports):
+                        # Avoid paying repeatedly for the same question in a repeated dry run.
+                        state.published.add(identity)
+            finally:
+                if state is not None:
+                    state.spent = cost_guard.total_spent
+                    state.save()
+
+        if bot.stop_for_credit:
+            stopping_for_credit = True
+            logger.warning(
+                "Stopping further LLM work in this cycle because OpenRouter credit errors persisted. "
+                "Any successful partial ensemble was still used. The next cycle will check credits again."
             )
-            questions = client.get_all_open_questions_from_tournament(target.tournament_id)
-            if target.skip_previously_forecasted:
-                questions = [q for q in questions if not getattr(q, "already_forecasted", False)]
-            if config.max_questions is not None:
-                questions = questions[: config.max_questions]
 
-            logger.info("Found %d eligible open question(s) in %s", len(questions), target.name)
-            if not questions:
-                continue
+    if credits.available():
+        if question_id is not None:
+            logger.info("Fetching single Metaculus post ID %d (dry_run=%s)", question_id, config.dry_run)
+            q_or_list = client.get_question_by_post_id(question_id, group_question_mode="unpack_subquestions")
+            questions = q_or_list if isinstance(q_or_list, list) else [q_or_list]
+            await forecast(questions, False)
+        else:
+            targets = list(config.resolve_tournaments(mode))
+            if not targets:
+                logger.info("No tournaments configured for mode=%s (e.g. MARKET_PULSE_TOURNAMENT_ID unset).", mode)
+                return 0
 
-            bot = AutonomousForecastBot(
-                config,
-                metaculus_client=client,
-                cost_guard=cost_guard,
-                skip_previously_forecasted_questions=target.skip_previously_forecasted,
-            )
-            reports = await bot.forecast_questions(questions, return_exceptions=True)
-            all_reports.extend(reports)
+            if mode == "all":
+                # MiniBench questions have the shortest forecasting windows.
+                targets.sort(key=lambda t: 0 if t.name == "MiniBench" else 1)
+
+            for target in targets:
+                if stopping_for_credit or not credits.available():
+                    break
+                if deadline is not None and time.time() >= deadline:
+                    logger.info("Loop time limit reached.")
+                    break
+                logger.info(
+                    "Checking tournament '%s' (id=%r, skip_previously_forecasted=%s, dry_run=%s)",
+                    target.name,
+                    target.tournament_id,
+                    target.skip_previously_forecasted,
+                    config.dry_run,
+                )
+                try:
+                    questions = client.get_all_open_questions_from_tournament(target.tournament_id)
+                except Exception as exc:
+                    logger.exception("Could not retrieve questions from %s", target.name)
+                    all_reports.append(exc)
+                    continue
+
+                if target.skip_previously_forecasted:
+                    questions = [q for q in questions if not getattr(q, "already_forecasted", False)]
+                if config.max_questions is not None:
+                    questions = questions[: config.max_questions]
+
+                logger.info("Found %d eligible open question(s) in %s", len(questions), target.name)
+                if not questions:
+                    continue
+                await forecast(questions, target.skip_previously_forecasted)
 
     valid = [r for r in all_reports if isinstance(r, ForecastReport)]
     errors = [r for r in all_reports if isinstance(r, BaseException)]
@@ -196,7 +327,7 @@ async def _run_live(
     print("=" * 76)
     action = "DRY RUN (not published)" if config.dry_run else "PUBLISHED"
     print(f"RUN SUMMARY [{action}]: {len(valid)} succeeded, {len(errors)} failed")
-    print(f"Estimated total spend: ${cost_guard.total_spent:.4f} / ${cost_guard.max_cost_per_run:.2f} cap")
+    print("Estimated total spend: $" + f"{cost_guard.total_spent:.4f} / $" + f"{cost_guard.max_cost_per_run:.2f} cap")
     for r in valid:
         print(f"  OK  {r.question.page_url} -> {r.prediction}")
     for exc in errors:
@@ -240,6 +371,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional cap on number of questions forecasted per tournament.",
     )
     parser.add_argument(
+        "--loop-minutes",
+        type=float,
+        default=0,
+        help="Repeat forecasting cycles for this many minutes (default: run once).",
+    )
+    parser.add_argument(
+        "--interval-minutes",
+        type=float,
+        default=15,
+        help="Minutes between the starts of repeated cycles (default: 15).",
+    )
+    parser.add_argument(
         "--verbose",
         action="store_true",
         help="Enable debug logging.",
@@ -269,7 +412,42 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
 
+    if (
+        not math.isfinite(args.loop_minutes)
+        or not math.isfinite(args.interval_minutes)
+        or args.loop_minutes < 0
+        or args.interval_minutes <= 0
+    ):
+        parser.error("--loop-minutes must be >= 0 and --interval-minutes must be > 0")
+    if args.loop_minutes > 0:
+        if args.question_id is not None:
+            parser.error("--loop-minutes cannot be combined with --question-id; use tournament mode")
+        return _run_loop(config, args.mode, args.loop_minutes, args.interval_minutes)
     return asyncio.run(_run_live(config, args.mode, args.question_id))
+
+
+def _run_loop(config: BotConfig, mode: RunMode, loop_minutes: float, interval_minutes: float) -> int:
+    state = LoopState(os.environ.get("METACULUS_LOOP_STATE", "").strip() or None)
+    deadline = time.time() + loop_minutes * 60
+    interval = interval_minutes * 60
+    any_success = False
+    while time.time() < deadline:
+        started = time.time()
+        try:
+            rc = asyncio.run(_run_live(config, mode, None, state=state, deadline=deadline))
+        except Exception:
+            logger.exception("Forecasting cycle failed; the next cycle will retry.")
+            rc = 1
+        any_success = any_success or rc == 0
+        remaining = deadline - time.time()
+        if remaining <= 0:
+            break
+        wait = min(remaining, max(0.0, started + interval - time.time()))
+        if wait == 0:
+            wait = min(remaining, 1.0)
+        logger.info("Waiting %.1f minutes before the next forecasting cycle.", wait / 60)
+        time.sleep(wait)
+    return 0 if any_success else 1
 
 
 if __name__ == "__main__":

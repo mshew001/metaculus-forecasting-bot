@@ -76,7 +76,11 @@ class BotConfig:
     temperature: float = 0.3
     llm_timeout_seconds: int = 90
     llm_allowed_tries: int = 2
-    max_concurrent_questions: int = 2
+    max_concurrent_questions: int = 1
+    forecaster_max_tokens: int = 4000
+    parser_max_tokens: int = 1000
+    summarizer_max_tokens: int = 1000
+    min_openrouter_credit: float = 0.75
 
     max_cost_per_run: float = 5.00
     max_cost_per_question: float = 0.50
@@ -175,6 +179,7 @@ def load_config(
 
     max_cost_run = float(source.get("MAX_COST_PER_RUN", "").strip() or "5.00")
     max_cost_q = float(source.get("MAX_COST_PER_QUESTION", "").strip() or "0.50")
+    min_credit = float(source.get("MIN_OPENROUTER_CREDIT", "").strip() or "0.75")
     rss_raw = source.get("ENABLE_RSS_FALLBACK", "true").strip().lower()
     enable_rss = rss_raw not in {"0", "false", "no", "off"}
 
@@ -198,6 +203,7 @@ def load_config(
         summarizer_model=summarizer_model,
         max_cost_per_run=max_cost_run,
         max_cost_per_question=max_cost_q,
+        min_openrouter_credit=min_credit,
         enable_rss_fallback=enable_rss,
         dry_run=dry_run,
         max_questions=max_questions,

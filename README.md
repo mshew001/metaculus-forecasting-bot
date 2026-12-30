@@ -31,7 +31,7 @@ An open-source, fully autonomous forecasting bot built for Metaculus cash-prize 
 
 ## FutureEval & Tournament Rules Compliance
 
-- **Strictly autonomous:** Runs unattended on GitHub Actions every 20 minutes (`*/20 * * * *`) with no human in the loop.
+- **Strictly autonomous:** Runs unattended with no human in the loop. The updated GitHub Actions workflow runs a continuous job that checks every 15 minutes for up to 5.5 hours, then starts its successor. The cron schedule remains a backstop.
 - **No community prediction copying:** Prompts and code never fetch or condition on Metaculus community predictions.
 - **Single forecast per MiniBench question:** Skips already-forecasted questions on all live tournaments.
 - **Transparent & inspectable:** Public, modular codebase with unit tests and structured reasoning comments on every forecast.
@@ -64,3 +64,26 @@ Add under **Settings -> Secrets and variables -> Actions**:
 - **Secrets (required):** `METACULUS_TOKEN`, `OPENROUTER_API_KEY`
 - **Secrets (optional, recommended):** `ASKNEWS_CLIENT_ID`, `ASKNEWS_SECRET`
 - **Repository Variables (optional):** `SPRING_FUTUREEVAL_TOURNAMENT_ID` (default `33232`), `MINIBENCH_TOURNAMENT_ID` (default `minibench`), `MARKET_PULSE_TOURNAMENT_ID`, `FORECASTER_MODELS`, `MAX_COST_PER_RUN`, `MAX_COST_PER_QUESTION`
+
+## Continuous execution and low credits
+
+With the updated .github/workflows/run_bot.yml, start the continuous loop from
+GitHub Actions by running **Run Metaculus Forecasting Bot** with continuous=true
+and dry_run=false. Scheduled runs also start it automatically. A manual run
+with the default inputs still runs once.
+
+To stop the continuous loop, disable the workflow in GitHub Actions and cancel
+its active run.
+
+Questions and model calls run sequentially. Each forecaster is limited to 4,000
+output tokens and the parser and summarizer to 1,000. One successful ensemble
+prediction is enough to publish a forecast. If OpenRouter remaining credit is
+below MIN_OPENROUTER_CREDIT (default 0.75 USD), the bot skips forecasting for
+that cycle and returns normally.
+
+Local loop option:
+
+    uv run python main.py --mode all --loop-minutes 330 --interval-minutes 15
+
+The 5.00 USD default MAX_COST_PER_RUN applies to the entire continuous job,
+across all of its cycles. MAX_COST_PER_QUESTION remains 0.50 USD by default.

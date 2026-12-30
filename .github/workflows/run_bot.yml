@@ -1,5 +1,7 @@
 name: Run Metaculus Forecasting Bot
 
+run-name: ${{ (github.event_name == 'schedule' || (inputs.continuous && !inputs.dry_run)) && 'Metaculus continuous loop' || (inputs.dry_run && 'Metaculus dry run' || 'Metaculus single live run') }}
+
 on:
   workflow_dispatch:
     inputs:
@@ -16,19 +18,147 @@ on:
         description: "Optional max questions per tournament (blank = unlimited)"
         required: false
         default: ""
+      continuous:
+        description: "Start a continuous self-restarting loop (scheduled runs always loop)"
+        required: false
+        type: boolean
+        default: false
+      parent_run_id:
+        description: "Internal: previous run in the continuous loop"
+        required: false
+        default: ""
   schedule:
-    # Every 20 minutes, offset off the hour for MiniBench's 3-hour windows
-    - cron: "*/20 * * * *"
+    # Backstop only. The continuous job checks for questions every 15 minutes.
+    - cron: "7,27,47 * * * *"
 
-concurrency:
-  group: ${{ github.workflow }}
-  cancel-in-progress: false
+permissions:
+  contents: read
+  actions: write
 
 jobs:
-  forecast:
+  check:
+    name: check
     runs-on: ubuntu-latest
-    timeout-minutes: 18
+    timeout-minutes: 5
+    outputs:
+      proceed: ${{ steps.check.outputs.proceed }}
     steps:
+      - name: Check for an existing live loop
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+          PARENT_RUN_ID: ${{ inputs.parent_run_id || '' }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          python3 - <<'PY'
+          import json, os, urllib.request
+
+          def output(proceed, message):
+              print(message)
+              with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+                  f.write("proceed=" + ("true" if proceed else "false") + "\n")
+
+          def api(path):
+              req = urllib.request.Request(
+                  os.environ.get("GITHUB_API_URL", "https://api.github.com") + path,
+                  headers={
+                      "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                      "Accept": "application/vnd.github+json",
+                      "X-GitHub-Api-Version": "2022-11-28",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=20) as response:
+                  return json.load(response)
+
+          def main():
+              if os.environ["DRY_RUN"].lower() == "true":
+                  output(True, "Dry run: using the separate dry-run concurrency group.")
+                  return
+
+              repo = os.environ["GITHUB_REPOSITORY"]
+              current = int(os.environ["CURRENT_RUN_ID"])
+              parent = os.environ.get("PARENT_RUN_ID", "").strip()
+              try:
+                  runs = {}
+                  for status in ("in_progress", "queued", "pending", "waiting", "requested"):
+                      data = api(
+                          f"/repos/{repo}/actions/workflows/run_bot.yml/runs"
+                          f"?status={status}&per_page=100"
+                      )
+                      for run in data.get("workflow_runs", []):
+                          runs[run["id"]] = run
+
+                  me = api(f"/repos/{repo}/actions/runs/{current}")
+                  for run in runs.values():
+                      rid = run["id"]
+                      if rid == current or str(rid) == parent or run.get("status") == "completed":
+                          continue
+                      if (run.get("display_title") or "") == "Metaculus dry run":
+                          continue
+
+                      jobs = api(
+                          f"/repos/{repo}/actions/runs/{rid}/jobs?filter=latest&per_page=100"
+                      ).get("jobs", [])
+                      check = next((j for j in jobs if j.get("name") == "check"), None)
+                      forecast = next((j for j in jobs if j.get("name") == "forecast"), None)
+
+                      if forecast is not None and forecast.get("conclusion") == "skipped":
+                          continue
+                      admitted = forecast is not None
+                      if check is not None:
+                          marker = next(
+                              (s for s in check.get("steps", []) if s.get("name") == "Proceed to forecasting"),
+                              None,
+                          )
+                          if marker is not None and marker.get("conclusion") == "skipped":
+                              continue
+                          if check.get("status") == "completed":
+                              if check.get("conclusion") != "success" or marker is None:
+                                  continue
+                              if marker.get("conclusion") == "success":
+                                  admitted = True
+
+                      older = run.get("run_number", 0) < me.get("run_number", 0)
+                      if admitted or older:
+                          output(
+                              False,
+                              f"Another live run ({rid}) is already active or pending. Exiting cleanly.",
+                          )
+                          return
+                  output(True, "No other live loop found; starting this run.")
+              except Exception as exc:
+                  output(
+                      True,
+                      f"Could not check other runs ({type(exc).__name__}); "
+                      "relying on the concurrency group to prevent overlap.",
+                  )
+
+          main()
+          PY
+
+      - name: Proceed to forecasting
+        if: ${{ steps.check.outputs.proceed == 'true' }}
+        run: echo "Proceeding to forecasting."
+
+  forecast:
+    name: forecast
+    needs: check
+    if: ${{ needs.check.outputs.proceed == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    concurrency:
+      group: ${{ inputs.dry_run && 'Run Metaculus Forecasting Bot-dry-run' || github.workflow }}
+      cancel-in-progress: false
+    env:
+      INPUT_MODE: ${{ inputs.mode || 'all' }}
+      INPUT_DRY_RUN: ${{ inputs.dry_run || false }}
+      INPUT_MAX_QUESTIONS: ${{ inputs.max_questions || '' }}
+      CONTINUOUS: ${{ github.event_name == 'schedule' || (inputs.continuous && !inputs.dry_run) }}
+    steps:
+      - name: Record start time
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
       - name: Check out repository
         uses: actions/checkout@v4
 
@@ -44,6 +174,8 @@ jobs:
         run: uv sync --locked
 
       - name: Run forecasting bot
+        id: bot
+        shell: bash
         env:
           METACULUS_TOKEN: ${{ secrets.METACULUS_TOKEN }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
@@ -56,12 +188,98 @@ jobs:
           MAX_COST_PER_RUN: ${{ vars.MAX_COST_PER_RUN || '5.00' }}
           MAX_COST_PER_QUESTION: ${{ vars.MAX_COST_PER_QUESTION || '0.50' }}
         run: |
-          MODE="${{ inputs.mode || 'all' }}"
-          EXTRA_ARGS=""
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
-            EXTRA_ARGS="$EXTRA_ARGS --dry-run"
+          set -u
+          case "$INPUT_MODE" in
+            all|spring|minibench|market_pulse|test) ;;
+            *) echo "Invalid mode: $INPUT_MODE" >&2; exit 2 ;;
+          esac
+          ARGS=(--mode "$INPUT_MODE")
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
           fi
-          if [ -n "${{ inputs.max_questions }}" ]; then
-            EXTRA_ARGS="$EXTRA_ARGS --max-questions ${{ inputs.max_questions }}"
+          if [ -n "$INPUT_MAX_QUESTIONS" ]; then
+            if ! [[ "$INPUT_MAX_QUESTIONS" =~ ^[0-9]+$ ]]; then
+              echo "max_questions must be a non-negative integer." >&2
+              exit 2
+            fi
+            ARGS+=(--max-questions "$INPUT_MAX_QUESTIONS")
           fi
-          uv run python main.py --mode "$MODE" $EXTRA_ARGS
+
+          if [ "$CONTINUOUS" != "true" ]; then
+            uv run python main.py "${ARGS[@]}"
+            exit $?
+          fi
+
+          echo "started=true" >> "$GITHUB_OUTPUT"
+          DEADLINE=$((JOB_START + 330 * 60))
+          HARD_END=$((JOB_START + 346 * 60))
+          INTERVAL_SECONDS=$((15 * 60))
+          export METACULUS_LOOP_STATE="$RUNNER_TEMP/metaculus-loop-state.json"
+          export METACULUS_STOP_AT="$DEADLINE"
+
+          any_success=0
+          last_rc=0
+          while (( $(date +%s) < DEADLINE )); do
+            cycle_start=$(date +%s)
+            remaining=$((HARD_END - cycle_start))
+            echo "Starting forecasting cycle at $(date -u '+%Y-%m-%d %H:%M:%S UTC')"
+            last_rc=0
+            timeout --signal=TERM --kill-after=30s "${remaining}s" \
+              uv run python main.py "${ARGS[@]}" || last_rc=$?
+            if [ "$last_rc" -eq 0 ]; then
+              any_success=1
+            else
+              echo "::warning::Forecasting cycle exited with code $last_rc."
+            fi
+            if [ "$last_rc" -eq 2 ]; then
+              echo "Invalid configuration or missing credentials; stopping this loop." >&2
+              echo "stop=true" >> "$GITHUB_OUTPUT"
+              exit 2
+            fi
+
+            now=$(date +%s)
+            next=$((cycle_start + INTERVAL_SECONDS))
+            if (( next >= DEADLINE )); then
+              echo "Next cycle would fall after the loop deadline; handing off to the next run."
+              break
+            fi
+            wait_seconds=$((next - now))
+            if (( wait_seconds < 1 )); then
+              wait_seconds=1
+            fi
+            echo "Waiting $wait_seconds seconds before the next cycle."
+            sleep "$wait_seconds"
+          done
+
+          if [ "$any_success" -eq 1 ]; then
+            exit 0
+          fi
+          exit "$last_rc"
+
+      - name: Start the next continuous run
+        if: ${{ !cancelled() && env.CONTINUOUS == 'true' && steps.bot.outputs.started == 'true' && steps.bot.outputs.stop != 'true' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -u
+          ARGS=(workflow run run_bot.yml
+            --repo "$GITHUB_REPOSITORY"
+            --ref "$GITHUB_REF_NAME"
+            -f "mode=$INPUT_MODE"
+            -F dry_run=false
+            -F continuous=true
+            -f "parent_run_id=$GITHUB_RUN_ID")
+          if [ -n "$INPUT_MAX_QUESTIONS" ]; then
+            ARGS+=(-f "max_questions=$INPUT_MAX_QUESTIONS")
+          fi
+          for attempt in 1 2 3; do
+            if gh "${ARGS[@]}"; then
+              echo "Started the next continuous run."
+              exit 0
+            fi
+            echo "::warning::Dispatch attempt $attempt failed."
+            sleep 10
+          done
+          echo "Could not start the next run; the backup cron schedule will restart the bot." >&2
+          exit 1
